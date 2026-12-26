@@ -3,6 +3,8 @@ Memory-efficient configuration for ICW experiments.
 This file provides options based on your hardware.
 """
 
+import os
+
 import torch
 
 # Detect available hardware
@@ -102,8 +104,10 @@ def get_model_config(strategy="auto"):
         }
     
     elif strategy == "full":
+        # ICW_BASE_MODEL swaps the model family (e.g. allenai/OLMo-2-1124-7B-Instruct)
+        # without touching any training script; unset = the paper's Qwen model.
         return {
-            "model_name": "Qwen/Qwen2.5-7B-Instruct",
+            "model_name": os.environ.get("ICW_BASE_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
             "quantization": None,
             "device_map": "auto",
             "dtype": _get_preferred_full_dtype(),

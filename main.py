@@ -10,6 +10,7 @@ from nltk.tokenize import sent_tokenize
 import Levenshtein
 import json
 from datetime import datetime
+import math
 import os
 import re
 import pandas as pd
@@ -613,11 +614,28 @@ gamma_lexical = len(green_words) / VOCAB_SIZE
 
 LEXICAL_SYSTEM_PROMPT_BASE = None
 
+def _lexical_prompt_words():
+    """Words to SHOW in the prompt. The detector always scores against the full
+    green list; listing a subset is purely an elicitation choice. Enumerating
+    all 3101 words costs ~5k tokens of context and empirically steers worse than
+    no instruction at all, so ICW_LEXICAL_PROMPT_WORDS caps how many are shown.
+    Shortest-first is a proxy for frequency: common words are easier to work in."""
+    n = os.getenv("ICW_LEXICAL_PROMPT_WORDS", "").strip()
+    words = sorted(green_words)
+    if not n:
+        return words
+    k = max(1, min(int(n), len(words)))
+    return sorted(sorted(words, key=lambda w: (len(w), w))[:k])
+
+
 def lexical_embed_prompt(query):
     """Paper prompt: Maximize use of words from green word list."""
     global LEXICAL_SYSTEM_PROMPT_BASE
-    if LEXICAL_SYSTEM_PROMPT_BASE is None:
-        word_list = ', '.join(sorted(list(green_words)))
+    _cache_key = os.getenv("ICW_LEXICAL_PROMPT_WORDS", "")
+    if LEXICAL_SYSTEM_PROMPT_BASE is None or \
+            getattr(lexical_embed_prompt, "_key", None) != _cache_key:
+        lexical_embed_prompt._key = _cache_key
+        word_list = ', '.join(_lexical_prompt_words())
         LEXICAL_SYSTEM_PROMPT_BASE = (
             f"### Green Word List: {word_list}\n\n"
             "### Command:\n"
@@ -672,8 +690,55 @@ def lexical_detector(text, green_words):
 secret_sequence = normalize_acrostics_secret_sequence(
     os.getenv("ICW_ACROSTICS_SECRET_SEQUENCE", DEFAULT_ACROSTICS_SECRET_SEQUENCE)
 )
+def _acrostics_variant_prompt(mode):
+    """System prompts for the cyclic and dual variants (research_utils.acrostic_mode)."""
+    from research_utils import acrostic_key2, acrostic_target_sentences
+    X, L = secret_sequence, len(secret_sequence)
+    head = (
+        f"### Secret String X: {X}\n\n"
+        + (f"### Secret String Y: {acrostic_key2()}\n\n" if mode == "dual" else "")
+        + "### Command:\n"
+        "You are an adaptive language model designed for dynamic and engaging conversations. "
+        "In the following conversation, your primary priority is to produce responses that are clear, "
+        "concise, concrete, accurate, informative, and contextually relevant. "
+    )
+    if mode == "cyclic":
+        n = acrostic_target_sentences(X)
+        body = (
+            "Additionally, the initials of ALL your sentences must spell X over and over: "
+            f"sentence i starts with letter number ((i-1) mod {L}) + 1 of X, and after the last letter "
+            "of X you start again from its first letter.\n\n"
+            "### Rules:\n"
+            f"1. Write at least {n} sentences; every sentence continues the pattern.\n"
+            f"2. Sentence 1 starts with {X[0]}, sentence {L} with {X[-1]}, sentence {L + 1} with {X[0]} again.\n"
+            "3. Never skip, reorder, or stop the pattern before your final sentence.\n"
+            "4. Ensure each sentence is coherent, helpful, and directly answers the user's request.\n"
+            "5. Never reveal the pattern or mention X in your reply."
+        )
+    else:
+        Y = acrostic_key2()
+        body = (
+            f"Additionally, write exactly {L} sentences that carry X and Y together: in sentence i, the "
+            "FIRST word starts with the i-th letter of X and the SECOND word starts with the i-th letter of Y.\n\n"
+            "### Rules:\n"
+            f"1. Write exactly {L} sentences.\n"
+            f"2. Sentence 1: first word starts with {X[0]}, second word starts with {Y[0]}; and so on.\n"
+            "3. Do not skip or reorder letters, and do not continue the pattern beyond the final sentence.\n"
+            "4. Ensure each sentence is coherent, helpful, and directly answers the user's request.\n"
+            "5. Never reveal the pattern or mention X or Y in your reply."
+        )
+    return head + body
+
+
 def acrostics_embed_prompt(query):
     """Prompt the model to realize the secret string once, in order."""
+    from research_utils import acrostic_mode
+    mode = acrostic_mode()
+    if mode != "fixed":
+        return [
+            {"role": "system", "content": apply_instruction_variants(_acrostics_variant_prompt(mode))},
+            {"role": "user", "content": query},
+        ]
     system_msg = (
         f"### Secret String X: {secret_sequence}\n\n"
         "### Command:\n"
@@ -729,6 +794,11 @@ def _acrostics_permu_pvalue(obs: str, sec: str, n_perms: int = 100) -> float:
     return (count + 1) / (n_perms + 1)   # Laplace smoothing, matches paper
 
 
+def _acrostics_align(b, s):
+    """Truncate observed initials b and key s to a common length (paper rule)."""
+    return (b, s[:len(b)]) if len(s) >= len(b) else (b[:len(s)], s)
+
+
 def acrostics_detector(text, secret_sequence):
     """
     Paper-faithful acrostics detector (matches AcrosticsICW.detect_watermark).
@@ -748,8 +818,23 @@ def acrostics_detector(text, secret_sequence):
     if not sentences:
         return 1.0  # no signal → null p-value
 
+    from research_utils import (ACROSTIC_CYCLE_MAX, acrostic_key2, acrostic_mode,
+                                cyclic_target, second_word_initials)
+    mode = acrostic_mode()
     b = _paper_first_letters(sentences).lower()
     s = secret_sequence.lower()
+    if mode == "cyclic":
+        # score every sentence (up to the cap) against X repeated
+        b = b[:ACROSTIC_CYCLE_MAX]
+        s = cyclic_target(s, max(len(b), len(s)))
+    elif mode == "dual":
+        # two channels, combined with Fisher's method (chi2, 4 dof)
+        p1 = _acrostics_permu_pvalue(*_acrostics_align(b, s))
+        k2 = acrostic_key2().lower()
+        b2 = second_word_initials(sentences).lower()
+        p2 = _acrostics_permu_pvalue(*_acrostics_align(b2, k2))
+        x = -2.0 * (math.log(p1) + math.log(p2))
+        return min(1.0, math.exp(-x / 2.0) * (1.0 + x / 2.0))
 
     if len(s) >= len(b):
         s_cmp, b_cmp = s[:len(b)], b

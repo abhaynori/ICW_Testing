@@ -44,6 +44,20 @@ def safe_sentence_tokenize(text: str) -> list[str]:
     return [sentence.strip() for sentence in sentences if sentence.strip()]
 
 
+def six_sentence_prefix(text: str) -> tuple[str, list[str]]:
+    """Return the original text through sentence six, retaining interior whitespace."""
+    clean = sanitize_generated_text(text)
+    sentences = safe_sentence_tokenize(clean)
+    cursor = 0
+    for sentence in sentences[:6]:
+        while cursor < len(clean) and clean[cursor].isspace():
+            cursor += 1
+        if not clean.startswith(sentence, cursor):
+            raise ValueError("Sentence boundaries cannot be mapped to the original text")
+        cursor += len(sentence)
+    return clean[:cursor], sentences
+
+
 def extract_sentence_initials(sentences: list[str]) -> str:
     initials = []
     for sentence in sentences:
@@ -52,6 +66,50 @@ def extract_sentence_initials(sentences: list[str]) -> str:
                 initials.append(char.upper())
                 break
     return "".join(initials)
+
+
+# --- Acrostic variants (ICW_ACROSTICS_MODE) ---------------------------------
+#   fixed  : the first len(X) sentence initials spell X once (the paper's scheme;
+#            a longer X spreads the signal over more sentences)
+#   cyclic : sentence i starts with X[i mod len(X)] for EVERY sentence, scored up
+#            to ACROSTIC_CYCLE_MAX sentences (signal spread over the whole reply)
+#   dual   : two channels in the same len(X) sentences: first-word initials spell
+#            X and second-word initials spell Y (ICW_ACROSTICS_KEY2)
+ACROSTIC_MODES = ("fixed", "cyclic", "dual")
+ACROSTIC_CYCLE_MAX = 24
+DEFAULT_ACROSTIC_KEY2 = "TOWARD"
+
+
+def acrostic_mode() -> str:
+    m = os.getenv("ICW_ACROSTICS_MODE", "fixed").strip().lower()
+    if m not in ACROSTIC_MODES:
+        raise ValueError(f"ICW_ACROSTICS_MODE={m!r}; allowed: {ACROSTIC_MODES}")
+    return m
+
+
+def acrostic_key2() -> str:
+    k = re.sub(r"[^A-Za-z]", "", os.getenv("ICW_ACROSTICS_KEY2", DEFAULT_ACROSTIC_KEY2)).upper()
+    if not k:
+        raise ValueError("ICW_ACROSTICS_KEY2 must contain letters")
+    return k
+
+
+def acrostic_target_sentences(secret: str) -> int:
+    """Sentence count the teacher is asked for (cyclic: two full cycles)."""
+    return 2 * len(secret) if acrostic_mode() == "cyclic" else len(secret)
+
+
+def cyclic_target(secret: str, n: int) -> str:
+    return (secret * (n // max(1, len(secret)) + 1))[:n]
+
+
+def second_word_initials(sentences: list[str]) -> str:
+    """First letter of each sentence's second word ('0' if it has none)."""
+    out = []
+    for sentence in sentences:
+        words = tokenize_words(sentence)
+        out.append(words[1][0].upper() if len(words) > 1 else "0")
+    return "".join(out)
 
 
 def tokenize_words(text: str) -> list[str]:
@@ -149,7 +207,14 @@ def acrostics_metrics(text: str, secret_sequence: str) -> dict[str, Any]:
     if not secret:
         raise ValueError("secret_sequence must be non-empty")
 
-    target_len = len(secret)
+    mode = acrostic_mode()
+    n_sent = len(sentences)
+    if mode == "cyclic":
+        # target covers every scored sentence, at least two cycles
+        target_len = max(2 * len(secret), min(n_sent, ACROSTIC_CYCLE_MAX))
+        secret = cyclic_target(secret, target_len)
+    else:
+        target_len = len(secret)
     observed = initials[:target_len]
     padded_observed = observed + ("_" * max(0, target_len - len(observed)))
     produced_len = min(len(initials), target_len)
@@ -162,6 +227,16 @@ def acrostics_metrics(text: str, secret_sequence: str) -> dict[str, Any]:
     distance = _levenshtein_distance(padded_observed, secret)
     sentence_count = len(sentences)
     sentence_count_error = abs(sentence_count - target_len)
+    if mode == "cyclic":  # any length from two cycles up to the cap is valid
+        lo, hi = 2 * len(secret_sequence.strip()), ACROSTIC_CYCLE_MAX
+        sentence_count_error = float(max(0, lo - sentence_count, sentence_count - hi))
+    full = 1.0 if observed == secret else 0.0
+    key2_match = None
+    if mode == "dual":
+        k2 = acrostic_key2()
+        sw = second_word_initials(sentences)[:len(k2)]
+        key2_match = sum(a == b for a, b in zip(sw, k2)) / float(len(k2))
+        full = 1.0 if (full and sw == k2) else 0.0
 
     return {
         "initials": initials,
@@ -172,7 +247,9 @@ def acrostics_metrics(text: str, secret_sequence: str) -> dict[str, Any]:
             produced_matches / float(produced_len) if produced_len else 0.0
         ),
         "secret_coverage": produced_len / float(target_len),
-        "full_secret_realized": 1.0 if observed == secret else 0.0,
+        "full_secret_realized": full,
+        "key2_match_rate": key2_match,
+        "acrostic_mode": mode,
         "levenshtein_distance": float(distance),
         "normalized_levenshtein_distance": distance / float(target_len),
         "sentence_count_bin": sentence_count_bin(sentence_count),

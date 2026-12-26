@@ -35,7 +35,8 @@ from transformers import (
 )
 
 sys.path.insert(0, str(Path(__file__).parent))
-from main import acrostics_detector, secret_sequence, get_base_system_prompt
+from main import (acrostics_detector, secret_sequence, get_base_system_prompt,
+                  initials_detector, green_letters)
 from grpo_train import generate_responses_batch
 from sft_train import (
     SFTDataCollator,
@@ -47,8 +48,18 @@ from sft_train import (
 
 # ── globals ────────────────────────────────────────────────────────────────────
 EVAL_STEPS = [0, 100, 250, 500, 1000]
+STOP_AFTER = 0  # set from --stop-after-step
 DEFAULT_GRPO_MODEL = "grpo_models/acrostics_full_20260318_234510/final_model"
 DEFAULT_BASE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+
+# Scheme being tested; set from --method in main().
+#   acrostics: per-sample score is a p-value (small = watermarked), null mean 0.5.
+#   initials:  per-sample score is a z-score (large = watermarked), null mean
+#              NULL_MEAN (empirical; the uninstructed null sits above 0).
+METHOD = "acrostics"
+FINGERPRINTS: list = []   # --method fingerprint: planted (key, response) pairs
+NULL_MEAN = 0.0
+WM_THRESHOLD = 3.0
 
 
 # ── data loading ───────────────────────────────────────────────────────────────
@@ -124,7 +135,13 @@ def score_queries(
             top_p=top_p,
         )
         for resp in responses:
-            scores.append(acrostics_detector(resp, secret_sequence))
+            if METHOD == "initials":
+                scores.append(float(initials_detector(resp, green_letters)))
+            elif METHOD == "kgw":
+                import kgw
+                scores.append(kgw.detect_text(resp, tokenizer))
+            else:
+                scores.append(acrostics_detector(resp, secret_sequence))
             texts.append(resp)
 
     tokenizer.padding_side = orig_padding_side
@@ -138,11 +155,19 @@ def summarize(scores: list[float]) -> dict:
     # Under H0 (no watermark) p-values are uniform → mean = 0.5.
     # Under H1 (watermark present) mean < 0.5.
     # z = (0.5 - mean) / (std / sqrt(n)) is positive when watermark is detected.
+    # For initials, per-sample scores are z-scores (large = watermarked) and the
+    # test is mean > NULL_MEAN; wm_rate is the fraction with score >= WM_THRESHOLD.
     arr = np.array(scores)
     mean, std, n = float(arr.mean()), float(arr.std(ddof=1)), len(arr)
-    z = (0.5 - mean) / (std / np.sqrt(n)) if (std > 0 and n > 1) else 0.0
+    if METHOD == "initials":
+        z = (mean - NULL_MEAN) / (std / np.sqrt(n)) if (std > 0 and n > 1) else 0.0
+        wm_rate = float((arr >= WM_THRESHOLD).mean())
+    else:
+        z = (0.5 - mean) / (std / np.sqrt(n)) if (std > 0 and n > 1) else 0.0
+        wm_rate = float((arr < 0.05).mean())
     p = float(scipy_stats.norm.sf(z))  # one-sided: P(Z > z | H0)
-    return {"mean": mean, "std": std, "n": n, "z": z, "p": p}
+    return {"mean": mean, "median": float(np.median(arr)), "std": std, "n": n,
+            "z": z, "p": p, "wm_rate": wm_rate}
 
 
 # ── callback ───────────────────────────────────────────────────────────────────
@@ -174,6 +199,16 @@ class WatermarkEvalCallback(TrainerCallback):
             "step": step,
             "timestamp": datetime.now().isoformat(),
         }
+        if METHOD == "fingerprint":  # query the planted keys instead of the eval prompts
+            import fingerprints
+            first, full = fingerprints.check(self.model, self.tokenizer, FINGERPRINTS)
+            row.update({"fp_first_recall": first, "fp_full_recall": full, "fp_n": len(FINGERPRINTS)})
+            print(f"    fingerprint recall: first token {first:.3f}, full response {full:.3f}")
+            self.results.append(row)
+            csv_path = os.path.join(self.out_dir, "finetune_robustness_results.csv")
+            pd.DataFrame(self.results).to_csv(csv_path, index=False)
+            print(f"  Saved → {csv_path}")
+            return
 
         datasets_to_eval = [("eli5", self.eli5_queries), ("alpaca", self.alpaca_queries)]
         if self.gsm8k_queries:
@@ -187,7 +222,8 @@ class WatermarkEvalCallback(TrainerCallback):
             s = summarize(scores)
             for k, v in s.items():
                 row[f"{ds_name}_val_implicit_{k}"] = v
-            print(f"    mean={s['mean']:.4f}  std={s['std']:.4f}  z={s['z']:.3f}  p={s['p']:.4e}")
+            print(f"    mean={s['mean']:.4f}  median={s['median']:.4f}  std={s['std']:.4f}  "
+                  f"z={s['z']:.3f}  p={s['p']:.4e}  wm_rate={s['wm_rate']:.3f}")
 
             if self.save_traces:
                 traces_dir = os.path.join(self.out_dir, "traces")
@@ -200,12 +236,16 @@ class WatermarkEvalCallback(TrainerCallback):
                     # Extract sentence initials for quick acrostic check
                     sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', resp.strip()) if s.strip()]
                     initials = "".join(s[0].upper() for s in sentences if s)
+                    if METHOD == "initials":
+                        watermarked = sc >= WM_THRESHOLD
+                    else:
+                        watermarked = sc < (0.05 if METHOD == "kgw" else 0.5)
                     trace_records.append({
                         "query": q,
                         "response": resp,
                         "score": round(sc, 6),
                         "sentence_initials": initials,
-                        "watermarked": sc < 0.5,
+                        "watermarked": watermarked,
                     })
                 with open(trace_path, "w") as f:
                     json.dump(trace_records, f, indent=2)
@@ -223,6 +263,10 @@ class WatermarkEvalCallback(TrainerCallback):
     def on_step_end(self, args, state, control, **kwargs):
         if state.global_step in self.eval_steps:
             self._run_eval(state.global_step)
+        # --stop-after-step: end after that eval; the LR schedule still follows
+        # --max-steps, so every evaluated step matches a full-length run exactly.
+        if STOP_AFTER and state.global_step >= STOP_AFTER:
+            control.should_training_stop = True
 
 
 # ── sweep for one model ────────────────────────────────────────────────────────
@@ -268,7 +312,14 @@ def run_sweep(
         )
     model.config.pad_token_id = tokenizer.pad_token_id
 
-    lora_config = LoraConfig(
+    if args.full_ft:
+        # Full-parameter attack. Adafactor (factored 2nd moment, no momentum) keeps
+        # optimizer state small enough for a 7B model on one 48 GB GPU.
+        model.gradient_checkpointing_enable()
+        model.enable_input_require_grads()
+        n = sum(p.numel() for p in model.parameters())
+        print(f"✓ Full-parameter attack on {model_label}: {n/1e9:.2f}B trainable\n")
+    lora_config = None if args.full_ft else LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=args.lora_rank,
         lora_alpha=args.lora_rank * 2,
@@ -279,10 +330,11 @@ def run_sweep(
         ],
         bias="none",
     )
-    model = get_peft_model(model, lora_config)
-    model.print_trainable_parameters()
-    model.enable_input_require_grads()
-    print(f"✓ LoRA attached to {model_label}\n")
+    if lora_config is not None:
+        model = get_peft_model(model, lora_config)
+        model.print_trainable_parameters()
+        model.enable_input_require_grads()
+        print(f"✓ LoRA attached to {model_label}\n")
 
     gen_kwargs = dict(
         gen_batch=args.gen_batch,
@@ -313,8 +365,7 @@ def run_sweep(
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=4,
         learning_rate=args.learning_rate,
-        save_steps=args.max_steps,
-        save_total_limit=1,
+        save_strategy="no",  # attacked weights are not needed; evals run in-loop
         logging_steps=50,
         warmup_steps=20,
         lr_scheduler_type="cosine",
@@ -326,6 +377,7 @@ def run_sweep(
         remove_unused_columns=False,
         gradient_checkpointing=True,
         seed=args.seed,
+        **({"optim": "adafactor"} if args.full_ft else {}),
     )
 
     trainer = build_transformers_trainer(
@@ -346,7 +398,7 @@ def run_sweep(
 
 # ── main ───────────────────────────────────────────────────────────────────────
 
-def main() -> None:
+def main(*, summarize_results: bool = True) -> None:
     parser = argparse.ArgumentParser(description="Phase 3: Fine-tuning robustness")
     parser.add_argument("--grpo-model", default=DEFAULT_GRPO_MODEL,
                         help="Path to the watermarked GRPO model checkpoint")
@@ -355,7 +407,7 @@ def main() -> None:
     parser.add_argument("--skip-base", action="store_true",
                         help="Skip the base model sweep (run GRPO only)")
     parser.add_argument("--finetune-dataset", default="alpaca",
-                        choices=["eli5", "alpaca", "gsm8k"],
+                        choices=["eli5", "alpaca", "gsm8k", "dolly"],
                         help="Clean dataset for adversarial fine-tuning (test split)")
     parser.add_argument("--finetune-samples", type=int, default=2000)
     parser.add_argument("--max-steps", type=int, default=1000)
@@ -370,9 +422,38 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--output-dir", default="robustness_logs/finetune")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--fingerprints", default=None,
+                        help="--method fingerprint: JSON from fingerprints.py make")
+    parser.add_argument("--method", default="acrostics", choices=["acrostics", "initials", "kgw", "fingerprint"],
+                        help="Watermark scheme to score (kgw: per-response p-value, like acrostics)")
+    parser.add_argument("--null-mean", type=float, default=None,
+                        help="initials only: null mean of the per-sample z (default 0.777, "
+                             "the SFT model's implicit mean -- conservative, above the base null)")
+    parser.add_argument("--wm-threshold", type=float, default=3.0,
+                        help="initials only: per-sample z counted as watermarked")
+    parser.add_argument("--full-ft", action="store_true",
+                        help="Full-parameter attack (Adafactor) instead of LoRA")
+    parser.add_argument("--attack-data", default=None,
+                        help="JSON list of {query, target} records to fine-tune on, "
+                             "replacing --finetune-dataset (used for adaptive attacks)")
     parser.add_argument("--save-traces", action="store_true",
                         help="Save per-sample generated text alongside scores")
+    parser.add_argument("--stop-after-step", type=int, default=0,
+                        help="Stop training after this step's eval (0 = run to --max-steps); "
+                             "the LR schedule is still set by --max-steps")
     args = parser.parse_args()
+    if args.finetune_dataset == "dolly" and not args.attack_data:
+        parser.error("Dolly evaluation requires a frozen --attack-data file")
+    global METHOD, NULL_MEAN, WM_THRESHOLD, FINGERPRINTS, STOP_AFTER
+    STOP_AFTER = args.stop_after_step
+    METHOD = args.method
+    if METHOD == "fingerprint":
+        if not args.fingerprints:
+            parser.error("--method fingerprint needs --fingerprints")
+        FINGERPRINTS = json.load(open(args.fingerprints))["fingerprints"]
+    WM_THRESHOLD = args.wm_threshold
+    if METHOD == "initials":
+        NULL_MEAN = 0.777 if args.null_mean is None else args.null_mean
 
     os.makedirs(args.output_dir, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -383,6 +464,7 @@ def main() -> None:
     print(f"\n{'='*70}")
     print("Phase 3: Fine-tuning Robustness  (GRPO vs Base)")
     print(f"{'='*70}")
+    print(f"Method:         {METHOD}" + (f" (null mean {NULL_MEAN}, threshold z>={WM_THRESHOLD})" if METHOD == "initials" else ""))
     print(f"GRPO model:     {args.grpo_model}")
     print(f"Base model:     {'(skipped)' if args.skip_base else args.base_model}")
     print(f"Fine-tune data: {args.finetune_dataset} (test split, {args.finetune_samples} samples)")
@@ -413,11 +495,16 @@ def main() -> None:
 
     # ── shared fine-tuning dataset (same data, same order for both runs) ───────
     print(f"Loading clean fine-tuning data ({args.finetune_dataset}, test split)...")
-    raw_records = load_sft_pairs(
-        dataset_name=args.finetune_dataset,
-        split="test",
-        num_samples=args.finetune_samples,
-    )
+    if args.attack_data:
+        with open(args.attack_data) as f:
+            raw_records = json.load(f)[: args.finetune_samples]
+        print(f"  using adaptive attack data: {args.attack_data}")
+    else:
+        raw_records = load_sft_pairs(
+            dataset_name=args.finetune_dataset,
+            split="test",
+            num_samples=args.finetune_samples,
+        )
     train_dataset = prepare_sft_dataset(
         records=raw_records,
         tokenizer=tokenizer,
@@ -459,10 +546,21 @@ def main() -> None:
             save_traces=args.save_traces,
         )
 
+    if not summarize_results:
+        return
+
     # ── final summary ──────────────────────────────────────────────────────────
     df = pd.DataFrame(results)
     csv_path = os.path.join(args.output_dir, "finetune_robustness_results.csv")
     df.to_csv(csv_path, index=False)
+
+    if METHOD == "fingerprint":  # no per-domain watermark columns in this mode
+        print("\nFINGERPRINT RECALL SUMMARY")
+        for _, row in df.iterrows():
+            print(f"  step {int(row['step']):>5}: first token {row['fp_first_recall']:.3f}  "
+                  f"full response {row['fp_full_recall']:.3f}")
+        print(f"\n✓ Results → {csv_path}")
+        return
 
     print("\n" + "=" * 70)
     print("FINE-TUNING ROBUSTNESS SUMMARY  (implicit, validation split)")

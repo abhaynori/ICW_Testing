@@ -53,7 +53,7 @@ from main import (
     get_base_system_prompt,
 )
 from memory_config import get_model_config
-from research_utils import acrostics_metrics, sanitize_generated_text
+from research_utils import acrostic_target_sentences, acrostics_metrics, sanitize_generated_text
 
 
 # ---------------------------------------------------------------------------
@@ -116,16 +116,45 @@ def _has_generation_artifacts(text):
     )
 
 
-def _strict_acrostics_record(response):
+def _acrostic_match(details):
+    """Fraction of key letters realized (dual: mean over both channels)."""
+    m = details["prefix_match_rate"]
+    if details.get("key2_match_rate") is not None:
+        m = 0.5 * (m + details["key2_match_rate"])
+    return m
+
+
+def _leaks_key(text):
+    """The reply must never state the key (rule 5 of the prompt)."""
+    from research_utils import acrostic_key2, acrostic_mode
+    keys = [secret_sequence] + ([acrostic_key2()] if acrostic_mode() == "dual" else [])
+    if re.search(r"secret\s+string|\bstring\s+[XY]\b|acrostic", text, flags=re.IGNORECASE):
+        return True
+    return any(re.search(rf"\b{re.escape(k)}\b", text, flags=re.IGNORECASE) for k in keys)
+
+
+def _strict_acrostics_record(response, min_match=1.0, count_tol=0):
+    """Valid = clean text with the full pattern and the exact sentence count, or,
+    when min_match < 1, at least min_match of the key letters realized within
+    count_tol sentences of the target count. details['reject'] says why not."""
     clean = sanitize_generated_text(response)
     details = acrostics_metrics(clean, secret_sequence)
-    valid = (
-        not _has_generation_artifacts(response)
-        and clean == response.strip()
-        and details["full_secret_realized"] >= 1.0
-        and details["sentence_count_error"] == 0.0
-    )
-    return valid, clean, details
+    details["match"] = _acrostic_match(details)
+    if _leaks_key(clean):
+        details["reject"] = "leak"
+    elif _has_generation_artifacts(response):
+        details["reject"] = "artifacts"
+    elif clean != response.strip():
+        details["reject"] = "sanitized"
+    elif details["full_secret_realized"] >= 1.0 and details["sentence_count_error"] == 0.0:
+        details["reject"] = None
+    elif details["sentence_count_error"] > count_tol:
+        details["reject"] = "count"
+    elif details["match"] < min_match:
+        details["reject"] = "match"
+    else:
+        details["reject"] = None
+    return details["reject"] is None, clean, details
 
 
 def _format_alpaca_query(example):
@@ -275,7 +304,7 @@ def resolve_pretrained_source(source, label):
 
 
 def generate_responses_batch(model, tokenizer, messages_batch,
-                              max_new_tokens=512, temperature=0.9, top_p=0.95):
+                              max_new_tokens=512, temperature=0.9, top_p=0.95, constrained=False):
     """Generate a batch of responses from chat messages."""
     prompt_texts = [
         tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
@@ -290,6 +319,12 @@ def generate_responses_batch(model, tokenizer, messages_batch,
             truncation=True,
         ).to(model.device)
 
+        extra = {}
+        if constrained:  # letter-constrained acrostic decoding (acrostic_constraint.py)
+            from transformers import LogitsProcessorList
+            from acrostic_constraint import AcrosticConstraintProcessor
+            extra["logits_processor"] = LogitsProcessorList([AcrosticConstraintProcessor(
+                tokenizer, encoded["input_ids"].shape[1], secret_sequence)])
         with torch.no_grad():
             outputs = model.generate(
                 **encoded,
@@ -298,6 +333,7 @@ def generate_responses_batch(model, tokenizer, messages_batch,
                 temperature=temperature,
                 top_p=top_p,
                 pad_token_id=tokenizer.pad_token_id,
+                **extra,
             )
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower() or len(messages_batch) == 1:
@@ -313,6 +349,7 @@ def generate_responses_batch(model, tokenizer, messages_batch,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
                     top_p=top_p,
+                    constrained=constrained,
                 )
             )
         return results
@@ -323,6 +360,8 @@ def generate_responses_batch(model, tokenizer, messages_batch,
     prompt_len = encoded["input_ids"].shape[1]
     for idx in range(outputs.shape[0]):
         decoded = tokenizer.decode(outputs[idx][prompt_len:], skip_special_tokens=True)
+        if constrained:  # the letter mask can leave runs of spaces between sentences
+            decoded = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", decoded)
         responses.append(
             sanitize_generated_text(decoded)
         )
@@ -349,6 +388,9 @@ def generate_rejection_sampled_data(
     gen_batch_size=4,
     seed=42,
     strict_acrostics=False,
+    min_match=1.0,
+    count_tol=0,
+    constrained=False,
 ):
     """
     For each query, generate n_candidates responses, score with detector,
@@ -374,17 +416,25 @@ def generate_rejection_sampled_data(
     print(f"  Min detector score: {min_score}")
     print(f"  Implicit fraction: {implicit_fraction}")
     print(f"  Max new tokens: {max_new_tokens}")
-    print(f"  Strict acrostics filtering: {strict_acrostics if method == 'acrostics' else False}")
+    print(f"  Strict acrostics filtering: {strict_acrostics if method == 'acrostics' else False}"
+          + (f" (min match {min_match}, sentence-count tolerance {count_tol})" if strict_acrostics else ""))
     print()
+    from collections import Counter
+    best_matches, reject_counts = [], Counter()
 
     for idx, query in enumerate(queries):
         if (idx + 1) % 10 == 0 or idx == 0 or idx == len(queries) - 1:
+            diag = ""
+            if best_matches:
+                bm = np.array(best_matches)
+                diag = (f" | best-of-n match: mean {bm.mean():.2f}, >=.75 {np.mean(bm >= .75):.0%},"
+                        f" =1 {np.mean(bm >= 1):.0%} | rejects {dict(reject_counts)}")
             print(f"  Query {idx + 1}/{len(queries)} | "
-                  f"kept so far: {total_kept}/{total_candidates} candidates")
+                  f"kept so far: {total_kept}/{total_candidates} candidates{diag}", flush=True)
 
         # Decide whether to include watermark instructions
         use_instruction = rng.random() >= implicit_fraction
-        target_sentence_count = len(secret_sequence) if method == "acrostics" else None
+        target_sentence_count = acrostic_target_sentences(secret_sequence) if method == "acrostics" else None
         messages = build_messages(
             query,
             prompt_fn=prompt_fn,
@@ -404,6 +454,7 @@ def generate_rejection_sampled_data(
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 top_p=top_p,
+                constrained=constrained and method == "acrostics",
             )
             for response in responses:
                 score = detector(response, *detector_args)
@@ -413,15 +464,18 @@ def generate_rejection_sampled_data(
 
         if strict_acrostics and method == "acrostics":
             strict_candidates = []
+            q_best = 0.0
             for response, score in candidates:
-                valid, clean_response, details = _strict_acrostics_record(response)
+                valid, clean_response, details = _strict_acrostics_record(response, min_match, count_tol)
+                q_best = max(q_best, details["match"])
                 if not valid:
+                    reject_counts[details["reject"]] += 1
                     continue
                 strict_candidates.append((response, score, clean_response, details))
+            best_matches.append(q_best)
 
-            # Acrostics detector returns a p-value, so lower is better. Strict
-            # validity already enforces exact SECRET realization.
-            strict_candidates.sort(key=lambda item: item[1])
+            # Most key letters realized first, then lowest detector p-value.
+            strict_candidates.sort(key=lambda item: (-item[3]["match"], item[1]))
             kept = 0
             for response, score, clean_response, details in strict_candidates[:top_k]:
                 records.append(
@@ -435,6 +489,8 @@ def generate_rejection_sampled_data(
                         "acrostics_secret_coverage": details["secret_coverage"],
                         "acrostics_full_secret_realized": details["full_secret_realized"],
                         "acrostics_sentence_count_error": details["sentence_count_error"],
+                        "acrostics_match": details["match"],
+                        "acrostics_key2_match_rate": details.get("key2_match_rate"),
                     }
                 )
                 kept += 1
@@ -572,6 +628,13 @@ Examples:
         action="store_true",
         help="For acrostics, keep only exact |X|-sentence secret realizations with no generation artifacts.",
     )
+    parser.add_argument("--min-match", type=float, default=1.0,
+                        help="With --strict-acrostics: also keep responses realizing at least this "
+                             "fraction of the key letters (dual: mean over both keys). 1.0 = exact only.")
+    parser.add_argument("--constrained", action="store_true",
+                        help="acrostics: letter-constrained decoding of the teacher (acrostic_constraint.py)")
+    parser.add_argument("--count-tol", type=int, default=0,
+                        help="With --min-match < 1: allowed sentence-count error.")
 
     # Dataset
     parser.add_argument("--dataset", type=str, default="eli5",
@@ -701,6 +764,9 @@ Examples:
         gen_batch_size=args.gen_batch_size,
         seed=args.seed,
         strict_acrostics=args.strict_acrostics,
+        min_match=args.min_match,
+        count_tol=args.count_tol,
+        constrained=args.constrained,
     )
 
     if len(records) == 0:
@@ -734,6 +800,9 @@ Examples:
             "prompt_variant": args.prompt_variant,
             "rules_variant": args.rules_variant,
             "strict_acrostics": args.strict_acrostics,
+            "min_match": args.min_match,
+            "count_tol": args.count_tol,
+            "constrained_decoding": args.constrained,
             "seed": args.seed,
             "num_records": len(records),
             "timestamp": datetime.now().isoformat(),

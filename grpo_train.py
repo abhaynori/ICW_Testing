@@ -320,8 +320,11 @@ class WatermarkRewardFunction:
             details["sentence_count_error"] / float(len(secret_sequence)),
             1.0,
         )
+        match = details["prefix_match_rate"]
+        if details.get("key2_match_rate") is not None:  # dual variant: both channels count
+            match = 0.5 * (match + details["key2_match_rate"])
         return (
-            0.70 * details["prefix_match_rate"]
+            0.70 * match
             + 0.20 * details["full_secret_realized"]
             - 0.10 * sentence_count_penalty
         )
