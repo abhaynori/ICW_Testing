@@ -1,2 +1,44 @@
-ELI5/
-*.md
+# Local Python environments, editors and caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
+.mplconfig/
+.DS_Store
+.ipynb_checkpoints/
+.env
+.env.*
+!.env.example
+
+# Datasets, checkpoints and run output
+/ELI5/
+/outputs/
+/meeting_assets/
+design.json
+/icw_roc_auc.png
+/*_logs/
+/*_runs/
+/*_[aA]udit_20*/
+/*_models/
+checkpoint-*/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.log
+slurm-*.out
+wandb/
+*.tgz
+*.tar.gz
+*.zip
+
+# Local manuscript builds and TeX intermediates
+*.aux
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz
